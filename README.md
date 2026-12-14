@@ -1,11 +1,26 @@
 # redline
 
 Per-domain clock + voltage-rail offsets for NVIDIA GPUs on Linux. Productizes
-a confirmed Windows RTX 5090 overclock profile (driver 617.42,
-profile "asdf") — five clock domains, each with a frequency offset (kHz) and
-two voltage-rail offsets (µV), driven by a config file and applied through
-the private GSP-RM clock-control family. Verified on RTX 5090 (Gb202) with
-the stock NVIDIA 620 driver branch; nvdriver-era history documented below.
+a confirmed Windows RTX 5090 overclock profile (source: driver 617.42 rig,
+profile "asdf") into a config-driven Linux tool: five clock domains, each
+with a frequency offset (kHz) and two voltage-rail offsets (µV), applied
+through the private GSP-RM clock-control family. Verified on RTX 5090
+(Gb202) with the stock NVIDIA 620 driver branch; nvdriver-era history is
+documented below.
+
+## What you get
+
+- **`load-oc.sh`** — the applier: five domains (GPC/XBAR/SYS/NVD/MCLK),
+  config-file driven, range-validated, dry-run capable, with control
+  readback + MSVDD rail window + current clocks after every apply.
+- **`oc-profile.conf`** — the profile values (seeded from the shipped
+  example: the current capella tuning).
+- **`xbar-probe/`** — the diagnostics kit: stock-geometry setter/readback
+  helpers, the MSVDD voltage-window tools, and the historical nvdriver-era
+  probes that mapped the private RM family (sources + Makefile).
+- **`docs/`** — the two phase records: the confirmed profile and the
+  mechanics/GSP-wedge write-ups.
+- **`get.sh` + `install.sh`** — the one-line bootstrap and its installer.
 
 ## What it unlocks
 
@@ -69,10 +84,33 @@ judge under real load.
   current clocks (`nvidia-smi`). Root is needed only when writing (the
   script re-execs itself under sudo); `--show`/`--dry-run` are root-free.
 
+## Prerequisites
+
+- Linux x86_64 with an NVIDIA driver loaded (verified on the stock 620
+  branch; the nvdriver path is historical — see History & docs).
+- Root for applying (`load-oc.sh` re-execs under sudo); `--show` and
+  `--dry-run` run unprivileged.
+- `cc` to build the helper binaries (the installer does it; `make` works
+  too). The CUDA helpers (`cuinit`, `load`) need nvcc — optional.
+- The device nodes (`/dev/nvidiactl`, `/dev/nvidia0`) world-rw — the
+  default on drivered systems.
+
 ## Quick start
+
+One line — fetches the kit and runs the installer (copies `load-oc.sh` +
+the diagnostics kit into `~/redline`, seeds the config from the example,
+and builds the helpers with `cc`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/slow4cyl/redline/main/get.sh | bash
+```
+
+Installer flags pass after `--` (e.g. `... | bash -s -- --prefix DIR --no-build`).
+Prefer to read or fork first? Clone the repo and run `./install.sh`.
+
+Then:
+
+```sh
 ~/redline/load-oc.sh --show          # effective values (no root)
 ~/redline/load-oc.sh                 # apply the profile (sudo)
 ~/redline/load-oc.sh --disable       # back to stock
@@ -83,6 +121,10 @@ Per-domain overrides without editing the config (frequency kHz, rails µV):
 ```sh
 ~/redline/load-oc.sh --set gpc=260000,-30000,0 --set xbar=500000,0,-10000
 ```
+
+Install options: `--prefix DIR` (default `~/redline`), `--no-build` (skip
+the helper build), `--dry-run` (print the plan, change nothing). Re-runs
+keep an existing `oc-profile.conf` untouched.
 
 ## The config file
 
