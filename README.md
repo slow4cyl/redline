@@ -1,92 +1,59 @@
 # redline
 
-Per-domain clock + voltage-rail offsets for NVIDIA GPUs on Linux. Productizes
-a confirmed Windows RTX 5090 overclock profile (source: driver 617.42 rig,
-profile "asdf") into a config-driven Linux tool: five clock domains, each
-with a frequency offset (kHz) and two voltage-rail offsets (µV), applied
-through the private GSP-RM clock-control family. Verified on RTX 5090
-(Gb202) with the stock NVIDIA 620 driver branch; nvdriver-era history is
-documented below.
+Per-domain clock + voltage-rail offsets for NVIDIA GPUs on Linux — a
+config-driven alternative to Windows-only GUI overclockers, talking to the
+GPU's Resource Manager directly. Five clock domains, each independently
+tunable. Verified on RTX 5090 (Gb202, stock NVIDIA 620 driver branch);
+the nvdriver-era history is documented below.
 
-## What you get
+## Features
 
-- **`load-oc.sh`** — the applier: five domains (GPC/XBAR/SYS/NVD/MCLK),
-  config-file driven, range-validated, dry-run capable, with control
-  readback + MSVDD rail window + current clocks after every apply.
-- **`oc-profile.conf`** — the profile values (seeded from the shipped
-  example: the current capella tuning).
-- **`xbar-probe/`** — the diagnostics kit: stock-geometry setter/readback
-  helpers, the MSVDD voltage-window tools, and the historical nvdriver-era
-  probes that mapped the private RM family (sources + Makefile).
-- **`docs/`** — the two phase records: the confirmed profile and the
-  mechanics/GSP-wedge write-ups.
-- **`get.sh` + `install.sh`** — the one-line bootstrap and its installer.
+- **Five tunable domains** — GPC (core), XBAR (fabric crossbar), SYS
+  (fabric system), NVD (video), MCLK (memory) — each with its own frequency
+  offset.
+- **Voltage-rail offsets per domain** — NVVDD (rail0) and MSVDD (rail1),
+  in microvolts.
+- **Config-file driven** — `oc-profile.conf`, plain KEY=VALUE (parsed,
+  never executed), seeded from a shipped example. Edit, run, done.
+- **CLI overrides** — per-domain `--set` without ever touching the file.
+- **Safety rails** — range validation before the driver is touched,
+  `--dry-run`, `--show`, `--disable` (back to stock).
+- **Verification after every apply** — control-block readback, MSVDD rail
+  window (min/live/max/overvoltage), current clocks/power/temperature.
+- **Root only when writing** — `--show` and `--dry-run` run unprivileged.
+- **Diagnostics kit included** — setter/readback helpers, voltage-window
+  tools, and the historical probes that mapped the control family
+  (sources + Makefile).
+- **One-line install** — no dependencies beyond `cc` and a drivered system.
+- **Documented failure modes** — the GSP-wedge incident and the safe write
+  pattern are written up, not rediscovered.
 
-## What it unlocks
+## What you can modify
 
-The confirmed profile (replicated 2026-12-13):
-
-| domain | clock offset | rail | voltage offset |
+| domain | what it controls | frequency | voltage rails |
 |---|---|---|---|
-| GPC (core) | +247 MHz | rail0 = NVVDD | −35 mV (capella now runs −38 mV) |
-| XBAR (fabric crossbar) | +489 MHz | rail1 = MSVDD | −12 mV |
-| SYS (fabric system) | +472 MHz | rail1 = MSVDD | −10 mV |
-| NVD (video) | +420 MHz | rail1 = MSVDD | −8 mV |
-| MCLK (memory) | +3,000 MHz effective | — | — |
+| GPC | core clock | offset, kHz | rail0 = NVVDD |
+| XBAR | fabric crossbar bandwidth | offset, kHz | rail1 = MSVDD |
+| SYS | fabric system clock | offset, kHz | rail1 = MSVDD |
+| NVD | video engine | offset, kHz | rail1 = MSVDD |
+| MCLK | memory | offset, kHz — 2:1 convention: 6,000,000 kHz = +3,000 MHz effective | — |
 
-plus voltage windows: NVVDD 800–1065 mV, MSVDD 870–1065 mV, MSVDD
-overvoltage limit +2 mV. Memory +3,999 (the Windows value) is SHELVED: the
-VBIOS ceiling is +3,000.
+Config keys: `<DOMAIN>_FREQ_KHZ`, `<DOMAIN>_RAIL0_UV`, `<DOMAIN>_RAIL1_UV`
+(15 keys — the format lives in `oc-profile.conf.example`; the shipped values
+are a starting point, not a ceiling).
 
-Units note: MCLK's config value 6,000,000 kHz yields **+3,000 MHz
-effective** — the 2:1 GDDR7 convention carries into the RM domain. Frequencies
-are kHz offsets, rails are microvolts; the config loader validates ranges
-(freq −2,000,000..20,000,000 kHz, rails ±200,000 µV) before touching the
-driver.
+Validation ranges, enforced before the driver is touched: frequency
+−2,000,000..20,000,000 kHz; rails ±200,000 µV.
 
-Observed on capella (the box this was built on): core 3127 MHz under load
-(nvdriver era), memory 16801 vs the natural 13801 ceiling, stability =
-byte-identical greedy probes at 417 W / 59 °C sustained, clean deep-idle DVFS.
+Rules of the road:
 
-Power reality: the 600 W cap binds sustained heavy workloads BEFORE the
-clocks do; voltage offsets eat headroom — **clocks first, voltages second**.
-MSVDD is shared by XBAR/SYS/NVD: those three offsets arbitrate together.
-Offsets shift the V/F curves — they are invisible at idle or locked clocks;
-judge under real load.
-
-## How it works
-
-- **The private RM control family** (not defined in the 620 public headers —
-  mapped empirically; see `docs/xocd2.md`; independently corroborated by a
-  published utility on a different Blackwell card and driver generation —
-  see Credits):
-  `GET_INFO 0x20809019`, `GET_CONTROL 0x2080901b` and
-  `SET_CONTROL 0x2080d01c`. Slot order from GET_INFO: 0=GPC, 1=XBAR,
-  2=MCLK, 3=SYS, 4=NVD/Video, 7=DISP. SET replaces the WHOLE record group —
-  read-modify-write, preserve the 0x1010 markers, restore + memcmp verify.
-  SET needs root; GET works unprivileged (the device nodes are world-rw).
-- **Record geometry is driver-dependent**: the nvdriver path carried 60-B
-  records (10,800-B info / 1,980-B control blocks); the stock 620 branch
-  uses 64-B records (R610 geometry: 12,336-B info / 2,108-B control).
-  The stock helpers (`ocx_set_stock`, `stock_dump`) target the stock
-  geometry; the nvdriver-era probes (`inspect`, `probe2`, …) answer
-  0x1f on stock — they are historical, valid on the nvdriver path only.
-- **Status 0 + readback echo does NOT prove hardware effect — measure.**
-  XBAR/SYS deltas are the observable; the GPC measure value is not the core
-  clock (use `nvidia-smi clocks.gr`). Known statuses: 0x0 OK, 0x1b
-  INSUFFICIENT_PERMISSIONS, 0x40 INVALID_STATE, 0x1f INVALID_ARGUMENT,
-  0x25 INVALID_DATA, 0x55 NOT_READY, 0x65 TIMEOUT.
-- **DANGER:** a `mode=1` write at record+0x08 WEDGED GSP-RM on this hardware
-  (clocks collapse, then 0x65/0x55; recovery = reboot). The incident is
-  written up in `docs/xocd2.md` §0 — read it before experimenting. The
-  published set_xbar utility zeroes the mode field before every SET —
-  mode=0 is the safe write path.
-- **load-oc.sh** wraps all of this: a config file loaded as plain KEY=VALUE
-  (never executed), per-domain validation, `--dry-run`, `--show`,
-  `--disable`, per-domain `--set` overrides, and after every apply: control
-  readback (`stock_dump`), the MSVDD rail window (`nvapi_volt_dump`), and
-  current clocks (`nvidia-smi`). Root is needed only when writing (the
-  script re-execs itself under sudo); `--show`/`--dry-run` are root-free.
+- Offsets shift the V/F curves — invisible at idle or locked clocks.
+  Judge under real load.
+- The power cap binds sustained heavy workloads BEFORE the clocks do;
+  voltage offsets eat headroom — **clocks first, voltages second**.
+- MSVDD is shared by XBAR/SYS/NVD: those three offsets arbitrate together.
+- Rail choice is card-specific: published guidance is rail 0 for 5060-class
+  cards, rail 1 (MSVDD) for 5070…5090 — capella's 5090 follows the latter.
 
 ## Prerequisites
 
@@ -130,24 +97,78 @@ Install options: `--prefix DIR` (default `~/redline`), `--no-build` (skip
 the helper build), `--dry-run` (print the plan, change nothing). Re-runs
 keep an existing `oc-profile.conf` untouched.
 
+## How it works
+
+- **The private RM control family** (not defined in the 620 public headers —
+  mapped empirically; see `docs/xocd2.md`; independently corroborated by a
+  published utility on a different Blackwell card and driver generation —
+  see Credits):
+  `GET_INFO 0x20809019`, `GET_CONTROL 0x2080901b` and
+  `SET_CONTROL 0x2080d01c`. Slot order from GET_INFO: 0=GPC, 1=XBAR,
+  2=MCLK, 3=SYS, 4=NVD/Video, 7=DISP. SET replaces the WHOLE record group —
+  read-modify-write, preserve the 0x1010 markers, restore + memcmp verify.
+  SET needs root; GET works unprivileged (the device nodes are world-rw).
+- **Record geometry is driver-dependent**: the nvdriver path carried 60-B
+  records (10,800-B info / 1,980-B control blocks); the stock 620 branch
+  uses 64-B records (R610 geometry: 12,336-B info / 2,108-B control).
+  The stock helpers (`ocx_set_stock`, `stock_dump`) target the stock
+  geometry; the nvdriver-era probes (`inspect`, `probe2`, …) answer
+  0x1f on stock — they are historical, valid on the nvdriver path only.
+- **Status 0 + readback echo does NOT prove hardware effect — measure.**
+  XBAR/SYS deltas are the observable; the GPC measure value is not the core
+  clock (use `nvidia-smi clocks.gr`). Known statuses: 0x0 OK, 0x1b
+  INSUFFICIENT_PERMISSIONS, 0x40 INVALID_STATE, 0x1f INVALID_ARGUMENT,
+  0x25 INVALID_DATA, 0x55 NOT_READY, 0x65 TIMEOUT.
+- **DANGER:** a `mode=1` write at record+0x08 WEDGED GSP-RM on this hardware
+  (clocks collapse, then 0x65/0x55; recovery = reboot). The incident is
+  written up in `docs/xocd2.md` §0 — read it before experimenting. The
+  published set_xbar utility zeroes the mode field before every SET —
+  mode=0 is the safe write path.
+- **load-oc.sh** wraps all of this: a config file loaded as plain KEY=VALUE
+  (never executed), per-domain validation, `--dry-run`, `--show`,
+  `--disable`, per-domain `--set` overrides, and after every apply: control
+  readback (`stock_dump`), the MSVDD rail window (`nvapi_volt_dump`), and
+  current clocks (`nvidia-smi`).
+
+## Why these domains matter
+
+- XBAR is the interconnect between the compute blocks, memory and external
+  interfaces — raising its clock raises that bandwidth. External Blackwell
+  measurements (RTX 5060, Gravitymark) show +0.5–1.3% per +100 MHz step,
+  degrading past ~+300 MHz (interconnect timing / ECC retries): the domain
+  does real work, up to a point.
+- Stability bar met on capella: byte-identical greedy inference probes
+  under sustained load, clean deep-idle DVFS, no throttling collapse —
+  the standard an offset regime has to pass before it counts.
+- The power trade is the whole game: under a cap, positive voltage offsets
+  LOSE score (published 5060 data: +10 and +25 mV both regress against
+  stock voltage); offsets-without-voltage win. That is the physics behind
+  the shipped tuning's fabric undervolts.
+
 ## The config file
 
-`oc-profile.conf` sits next to `load-oc.sh` (seeded from
-`oc-profile.conf.example` = the current capella tuning). The shipped example:
+`oc-profile.conf` sits next to `load-oc.sh`. The installer seeds it from
+`oc-profile.conf.example` (the current capella tuning) when none exists;
+re-runs never touch an existing file.
+
+Format — plain KEY=VALUE, one per line, `#` comments allowed; the loader
+parses without executing:
 
 ```
-GPC_FREQ_KHZ=247000   GPC_RAIL0_UV=-38000  GPC_RAIL1_UV=0
-XBAR_FREQ_KHZ=464000  XBAR_RAIL0_UV=0      XBAR_RAIL1_UV=-12000
-SYS_FREQ_KHZ=438000   SYS_RAIL0_UV=0       SYS_RAIL1_UV=-10000
-NVD_FREQ_KHZ=400000   NVD_RAIL0_UV=0       NVD_RAIL1_UV=-8000
-MCLK_FREQ_KHZ=6000000 MCLK_RAIL0_UV=0      MCLK_RAIL1_UV=0
+GPC_FREQ_KHZ / GPC_RAIL0_UV / GPC_RAIL1_UV
+XBAR_FREQ_KHZ / XBAR_RAIL0_UV / XBAR_RAIL1_UV
+SYS_FREQ_KHZ / SYS_RAIL0_UV / SYS_RAIL1_UV
+NVD_FREQ_KHZ / NVD_RAIL0_UV / NVD_RAIL1_UV
+MCLK_FREQ_KHZ / MCLK_RAIL0_UV / MCLK_RAIL1_UV
 ```
 
-That is capella's post-swap retune (2026-12-13, stock driver): the fabric
-domains sit below the untouched Windows-profile values (XBAR 464 vs 489, SYS
-438 vs 472, NVD 400 vs 420) and the core rail is −38 mV vs the profile's
-−35 mV. The script's built-in defaults (used when no config exists) are the
-untouched Windows values. Edit the file, run `load-oc.sh`.
+Units: frequencies in kHz offsets, rails in µV (see What you can modify
+for the MCLK 2:1 convention and the validation ranges). Edit the file,
+then run `load-oc.sh`. For one-offs, skip the file entirely:
+
+```sh
+load-oc.sh --set xbar=475000,0,-12000
+```
 
 ## Diagnostics kit (`xbar-probe/`)
 
