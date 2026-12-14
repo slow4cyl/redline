@@ -57,7 +57,9 @@ judge under real load.
 ## How it works
 
 - **The private RM control family** (not defined in the 620 public headers —
-  mapped empirically; see `docs/xocd2.md`):
+  mapped empirically; see `docs/xocd2.md`; independently corroborated by a
+  published utility on a different Blackwell card and driver generation —
+  see Credits):
   `GET_INFO 0x20809019`, `GET_CONTROL 0x2080901b` and
   `SET_CONTROL 0x2080d01c`. Slot order from GET_INFO: 0=GPC, 1=XBAR,
   2=MCLK, 3=SYS, 4=NVD/Video, 7=DISP. SET replaces the WHOLE record group —
@@ -76,7 +78,9 @@ judge under real load.
   0x25 INVALID_DATA, 0x55 NOT_READY, 0x65 TIMEOUT.
 - **DANGER:** a `mode=1` write at record+0x08 WEDGED GSP-RM on this hardware
   (clocks collapse, then 0x65/0x55; recovery = reboot). The incident is
-  written up in `docs/xocd2.md` §0 — read it before experimenting.
+  written up in `docs/xocd2.md` §0 — read it before experimenting. The
+  published set_xbar utility zeroes the mode field before every SET —
+  mode=0 is the safe write path.
 - **load-oc.sh** wraps all of this: a config file loaded as plain KEY=VALUE
   (never executed), per-domain validation, `--dry-run`, `--show`,
   `--disable`, per-domain `--set` overrides, and after every apply: control
@@ -177,7 +181,13 @@ time.
 The source Windows profile (v0.50.9, RTX 5090 rig, profile "asdf"); the
 2026-12-13 OpenCode + Hermes probing sessions that mapped the private RM
 family; NVAPI per-domain delta semantics reference (LACT PR #1266);
-persistence-unit pattern (kovasky's nvidia-xbar.service).
+persistence-unit pattern (kovasky's nvidia-xbar.service). The XBAR-via-
+ioctl lineage: Loong0x00's demo (the gist this kit's `xbar-probe/
+xbar_clock_demo.c` descends from; authored for driver 610 + RTX 5090),
+discussed in LACT issue #1147, published in Kovasky Buezo's "NVIDIA XBAR
+Overclocking on Linux" (set_xbar.c — same control family, record geometry
+and field offsets as mapped here, verified on an RTX 5060 across drivers
+595/610, incl. the rail-index guidance: rail 1 = MSVDD for 5070…5090).
 
 ## License
 
