@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -77,16 +78,41 @@ static int rec_for(const char *name) {
   return -1;
 }
 
+static int parse_i32(const char *arg, int32_t *value) {
+  char *end;
+  errno = 0;
+  long parsed = strtol(arg, &end, 0);
+  if (errno || end == arg || *end || parsed < INT32_MIN || parsed > INT32_MAX)
+    return -1;
+  *value = (int32_t)parsed;
+  return 0;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 5) {
-    fprintf(stderr, "usage: %s <gpc|xbar|mclk|sys|nvd> <freq_khz> <rail0_uv> <rail1_uv>\n", argv[0]);
+  int read_memory = argc == 2 && !strcmp(argv[1], "--read-memory");
+  int write_memory = argc == 3 && !strcmp(argv[1], "mclk");
+  if (argc != 5 && !read_memory && !write_memory) {
+    fprintf(stderr, "usage: %s <gpc|xbar|mclk|sys|nvd> <freq_khz> <rail0_uv> <rail1_uv>\n"
+                    "       %s --read-memory | mclk <freq_khz>\n", argv[0], argv[0]);
     return 1;
   }
-  int rec = rec_for(argv[1]);
+  int rec = rec_for(read_memory ? "mclk" : argv[1]);
   if (rec < 0) { fprintf(stderr, "unknown domain\n"); return 1; }
-  int32_t freq = (int32_t)strtol(argv[2], NULL, 0);
-  int32_t rail0 = (int32_t)strtol(argv[3], NULL, 0);
-  int32_t rail1 = (int32_t)strtol(argv[4], NULL, 0);
+  int32_t freq = 0, rail0 = 0, rail1 = 0;
+  if ((!read_memory && parse_i32(argv[2], &freq)) ||
+      (argc == 5 && (parse_i32(argv[3], &rail0) || parse_i32(argv[4], &rail1)))) {
+    fprintf(stderr, "invalid signed 32-bit offset\n");
+    return 1;
+  }
+
+  if (!read_memory && geteuid() == 0) {
+    int lock = open("/run/redline-clock-domains.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX) < 0) {
+      perror("clock domain lock");
+      return 1;
+    }
+    /* The process holds the lock through readback and releases it on exit. */
+  }
 
   int ctl = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
   int card = open("/dev/nvidia0", O_RDWR | O_CLOEXEC);
@@ -107,8 +133,23 @@ int main(int argc, char **argv) {
 
   static uint8_t before[CTRL_SZ], after[CTRL_SZ];
   uint32_t st = get_ctrl(before);
+  if (st != 0) {
+    fprintf(stderr, "baseline GET status=0x%08x\n", st);
+    return 1;
+  }
+  if (read_memory || write_memory) {
+    if (rdi32(before, REC(rec)) != 0x1010 || rdi32(before, REC(rec) + F_MODE) != 0) {
+      fprintf(stderr, "unsupported MCLK control record\n");
+      return 1;
+    }
+    if (read_memory) {
+      printf("%d\n", rdi32(before, REC(rec) + F_FREQ));
+      return 0;
+    }
+    rail0 = rdi32(before, REC(rec) + F_RAIL0);
+    rail1 = rdi32(before, REC(rec) + F_RAIL1);
+  }
   printf("baseline GET status=0x%08x\n", st);
-  if (st != 0) return 1;
   print_rec("baseline", before, rec);
 
   memcpy(after, before, CTRL_SZ);
@@ -116,6 +157,11 @@ int main(int argc, char **argv) {
   wri32(after, REC(rec) + F_FREQ, freq);
   wri32(after, REC(rec) + F_RAIL0, rail0);
   wri32(after, REC(rec) + F_RAIL1, rail1);
+  if (write_memory && !memcmp(before, after, CTRL_SZ))
+    return 0;
+
+  uint8_t expected[CTRL_SZ];
+  memcpy(expected, after, CTRL_SZ);
   st = send_ctrl(SET_CTRL_CMD, after, CTRL_SZ);
   printf("SET status=0x%08x\n", st);
   if (st != 0) return 1;
@@ -124,8 +170,10 @@ int main(int argc, char **argv) {
   printf("readback GET status=0x%08x\n", st);
   if (st != 0) return 1;
   print_rec("readback", after, rec);
-  if (memcmp(before, after, CTRL_SZ) != 0) {
-    printf("block changed beyond target record (see readback)\n");
+  if (memcmp(expected, after, CTRL_SZ) != 0) {
+    fprintf(stderr, "readback differs from the requested control block\n");
+    if (write_memory)
+      return 1;
   }
 
   printf("measure: GPC=%u XBAR=%u SYS=%u NVD=%u MCLK=%u\n",

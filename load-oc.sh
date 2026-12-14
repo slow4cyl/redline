@@ -212,7 +212,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
 
   if [[ -x "$VOLT" ]]; then
     echo
-    echo "== MSVDD rail window (min / live / max / OV) =="
+    echo "== MSVDD rail status (live / REL / ALT / OV) =="
     "$VOLT" | awk '
       /=== STATUS v1/ { in_status = 1; next }
       in_status && /rail1 @/ {

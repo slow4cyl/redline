@@ -92,7 +92,6 @@ user decision** (ocx.md §1); do not change the boot param without asking.
   Stock nvidia modules blacklisted in `/etc/modprobe.d/nvdriver.conf`.
 - `/dev/nvidia0` and `/dev/nvidiactl` are world-rw. GET works unprivileged;
   SET requires root (otherwise status `0x1b`).
-- sudo password: `123qwe`.
   NOPASSWD only for `nvidia-smi -lgc *`, `-rgc`, Xorg toggles.
 - CUDA 13.5 userspace and `/opt/cuda/bin/nvcc` are installed, but
   **CUDA currently fails**: `cuInit=100`; dmesg shows UVM `0x4b`

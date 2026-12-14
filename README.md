@@ -1,215 +1,235 @@
-# redline
+# Redline
 
-Per-domain clock + voltage-rail offsets for NVIDIA GPUs on Linux — a
-config-driven alternative to Windows-only GUI overclockers, talking to the
-GPU's Resource Manager directly. Five clock domains, each independently
-tunable. Verified on RTX 5090 (Gb202, stock NVIDIA 620 driver branch);
-the nvdriver-era history is documented below.
+Command-line tuning for NVIDIA GPUs on Linux. Adjust core, fabric, video and
+memory clocks, tune per-domain voltage offsets, and inspect board power and
+both voltage rails. Redline also prepares board-specific VBIOS overrides for
+limits that the running driver takes from firmware.
 
-## Features
+The stock-driver Resource Manager (RM) path was tested on an RTX 5090 (GB202)
+with NVIDIA's open kernel modules and driver **620.85.02**. On that card, the
+stock Linux driver exposes **400–600 W** for board power and **−2,000 to
++6,000 MHz** for the memory offset on the NVML scale. Query your own card
+before choosing values.
 
-- **Five tunable domains** — GPC (core), XBAR (fabric crossbar), SYS
-  (fabric system), NVD (video), MCLK (memory) — each with its own frequency
-  offset.
-- **Voltage-rail offsets per domain** — NVVDD (rail0) and MSVDD (rail1),
-  in microvolts.
-- **Config-file driven** — `oc-profile.conf`, plain KEY=VALUE (parsed,
-  never executed), seeded from a shipped example. Edit, run, done.
-- **CLI overrides** — per-domain `--set` without ever touching the file.
-- **Safety rails** — range validation before the driver is touched,
-  `--dry-run`, `--show`, `--disable` (back to stock).
-- **Verification after every apply** — control-block readback, MSVDD rail
-  window (min/live/max/overvoltage), current clocks/power/temperature.
-- **Root only when writing** — `--show` and `--dry-run` run unprivileged.
-- **Diagnostics kit included** — setter/readback helpers, voltage-window
-  tools, and the historical probes that mapped the control family
-  (sources + Makefile).
-- **One-line install** — no dependencies beyond `cc` and a drivered system.
-- **Documented failure modes** — the GSP-wedge incident and the safe write
-  pattern are written up, not rediscovered.
+| Task | Command |
+| --- | --- |
+| Inspect live board power, memory range and NVVDD/MSVDD | `redline-limits status` |
+| Preview or apply a five-domain clock and voltage profile | `load-oc.sh` |
+| Set or reset board power or the MCLK offset | `redline-limits power` / `memory` |
+| Preview experimental live voltage-limit changes | `redline-limits voltage` |
+| Inspect, plan or build a VBIOS override | `redline-limits vbios-fields` / `vbios-plan` / `vbios-build` |
+| Check the driver ranges after booting an override | `redline-limits unlock-check` |
 
-## What you can modify
+## Install and inspect
 
-| domain | what it controls | frequency | voltage rails |
-|---|---|---|---|
-| GPC | core clock | offset, kHz | rail0 = NVVDD |
-| XBAR | fabric crossbar bandwidth | offset, kHz | rail1 = MSVDD |
-| SYS | fabric system clock | offset, kHz | rail1 = MSVDD |
-| NVD | video engine | offset, kHz | rail1 = MSVDD |
-| MCLK | memory | offset, kHz — 2:1 convention: 6,000,000 kHz = +3,000 MHz effective | — |
+Use Linux x86-64 with the NVIDIA driver and `nvidia-smi`, Bash for the profile
+loader, Python 3.9+ for `redline-limits`, and `make` plus a C compiler for the
+RM helpers. Driver libraries supply NVML and NVAPI at runtime. Live writes
+need root. The profile loader requests `sudo` automatically.
 
-Config keys: `<DOMAIN>_FREQ_KHZ`, `<DOMAIN>_RAIL0_UV`, `<DOMAIN>_RAIL1_UV`
-(15 keys — the format lives in `oc-profile.conf.example`; the shipped values
-are a starting point, not a ceiling).
+```sh
+git clone https://github.com/slow4cyl/redline.git
+cd redline
+./install.sh --prefix "$PWD"
 
-Validation ranges, enforced before the driver is touched: frequency
-−2,000,000..20,000,000 kHz; rails ±200,000 µV.
+./redline-limits status
+./load-oc.sh --show
+./load-oc.sh --dry-run
+```
 
-Rules of the road:
+The installer seeds `oc-profile.conf` from the
+[example profile](oc-profile.conf.example) and preserves it on reinstall.
+The example was tuned for the reference RTX 5090. Review its offsets before
+applying them on your board.
 
-- Offsets shift the V/F curves — invisible at idle or locked clocks.
-  Judge under real load.
-- The power cap binds sustained heavy workloads BEFORE the clocks do;
-  voltage offsets eat headroom — **clocks first, voltages second**.
-- MSVDD is shared by XBAR/SYS/NVD: those three offsets arbitrate together.
-- Rail choice is card-specific: published guidance is rail 0 for 5060-class
-  cards, rail 1 (MSVDD) for 5070…5090 — capella's 5090 follows the latter.
-
-## Prerequisites
-
-- Linux x86_64 with an NVIDIA driver loaded (verified on the stock 620
-  branch; the nvdriver path is historical — see History & docs).
-- Root for applying (`load-oc.sh` re-execs under sudo); `--show` and
-  `--dry-run` run unprivileged.
-- `cc` to build the helper binaries (the installer does it; `make` works
-  too). The CUDA helpers (`cuinit`, `load`) need nvcc — optional.
-- The device nodes (`/dev/nvidiactl`, `/dev/nvidia0`) world-rw — the
-  default on drivered systems.
-
-## Quick start
-
-One line — fetches the kit and runs the installer (copies `load-oc.sh` +
-the diagnostics kit into `~/redline`, seeds the config from the example,
-and builds the helpers with `cc`):
+To install the published `main` branch into `~/redline`, use the bootstrap script.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/slow4cyl/redline/main/get.sh | bash
 ```
 
-Installer flags pass after `--` (e.g. `... | bash -s -- --prefix DIR --no-build`).
-Prefer to read or fork first? Clone the repo and run `./install.sh`.
+Use `--prefix DIR` for a different destination, `--no-build` to skip compiling
+helpers, or `--dry-run` to preview the installation. Pass bootstrap options
+with `bash -s --`, for example `bash -s -- --prefix ~/redline --no-build`.
 
-Then:
+## Clock and voltage-offset profiles
 
-```sh
-~/redline/load-oc.sh --show          # effective values (no root)
-~/redline/load-oc.sh                 # apply the profile (sudo)
-~/redline/load-oc.sh --disable       # back to stock
-```
+Edit `oc-profile.conf` next to `load-oc.sh`, or select another file with
+`--config FILE`. The loader parses plain `KEY=VALUE` lines and accepts `#`
+comments. It reads three keys per domain.
 
-Per-domain overrides without editing the config (frequency kHz, rails µV):
+| Domain | Clock | Rail used in the RTX 5090 example |
+| --- | --- | --- |
+| `GPC` | Graphics core | Rail 0 (NVVDD) |
+| `XBAR` | Fabric crossbar | Rail 1 (MSVDD) |
+| `SYS` | System fabric | Rail 1 (MSVDD) |
+| `NVD` | Video engine | Rail 1 (MSVDD) |
+| `MCLK` | Memory clock | Both offsets set to zero |
 
-```sh
-~/redline/load-oc.sh --set gpc=260000,-30000,0 --set xbar=500000,0,-10000
-```
-
-Install options: `--prefix DIR` (default `~/redline`), `--no-build` (skip
-the helper build), `--dry-run` (print the plan, change nothing). Re-runs
-keep an existing `oc-profile.conf` untouched.
-
-## How it works
-
-- **The private RM control family** (not defined in the 620 public headers —
-  mapped empirically; see `docs/xocd2.md`; independently corroborated by a
-  published utility on a different Blackwell card and driver generation —
-  see Credits):
-  `GET_INFO 0x20809019`, `GET_CONTROL 0x2080901b` and
-  `SET_CONTROL 0x2080d01c`. Slot order from GET_INFO: 0=GPC, 1=XBAR,
-  2=MCLK, 3=SYS, 4=NVD/Video, 7=DISP. SET replaces the WHOLE record group —
-  read-modify-write, preserve the 0x1010 markers, restore + memcmp verify.
-  SET needs root; GET works unprivileged (the device nodes are world-rw).
-- **Record geometry is driver-dependent**: the nvdriver path carried 60-B
-  records (10,800-B info / 1,980-B control blocks); the stock 620 branch
-  uses 64-B records (R610 geometry: 12,336-B info / 2,108-B control).
-  The stock helpers (`ocx_set_stock`, `stock_dump`) target the stock
-  geometry; the nvdriver-era probes (`inspect`, `probe2`, …) answer
-  0x1f on stock — they are historical, valid on the nvdriver path only.
-- **Status 0 + readback echo does NOT prove hardware effect — measure.**
-  XBAR/SYS deltas are the observable; the GPC measure value is not the core
-  clock (use `nvidia-smi clocks.gr`). Known statuses: 0x0 OK, 0x1b
-  INSUFFICIENT_PERMISSIONS, 0x40 INVALID_STATE, 0x1f INVALID_ARGUMENT,
-  0x25 INVALID_DATA, 0x55 NOT_READY, 0x65 TIMEOUT.
-- **DANGER:** a `mode=1` write at record+0x08 WEDGED GSP-RM on this hardware
-  (clocks collapse, then 0x65/0x55; recovery = reboot). The incident is
-  written up in `docs/xocd2.md` §0 — read it before experimenting. The
-  published set_xbar utility zeroes the mode field before every SET —
-  mode=0 is the safe write path.
-- **load-oc.sh** wraps all of this: a config file loaded as plain KEY=VALUE
-  (never executed), per-domain validation, `--dry-run`, `--show`,
-  `--disable`, per-domain `--set` overrides, and after every apply: control
-  readback (`stock_dump`), the MSVDD rail window (`nvapi_volt_dump`), and
-  current clocks (`nvidia-smi`).
-
-## Why these domains matter
-
-- XBAR is the interconnect between the compute blocks, memory and external
-  interfaces — raising its clock raises that bandwidth. External Blackwell
-  measurements (RTX 5060, Gravitymark) show +0.5–1.3% per +100 MHz step,
-  degrading past ~+300 MHz (interconnect timing / ECC retries): the domain
-  does real work, up to a point.
-- Stability bar met on capella: byte-identical greedy inference probes
-  under sustained load, clean deep-idle DVFS, no throttling collapse —
-  the standard an offset regime has to pass before it counts.
-- The power trade is the whole game: under a cap, positive voltage offsets
-  LOSE score (published 5060 data: +10 and +25 mV both regress against
-  stock voltage); offsets-without-voltage win. That is the physics behind
-  the shipped tuning's fabric undervolts.
-
-## The config file
-
-`oc-profile.conf` sits next to `load-oc.sh`. The installer seeds it from
-`oc-profile.conf.example` (the current capella tuning) when none exists;
-re-runs never touch an existing file.
-
-Format — plain KEY=VALUE, one per line, `#` comments allowed; the loader
-parses without executing:
-
-```
-GPC_FREQ_KHZ / GPC_RAIL0_UV / GPC_RAIL1_UV
-XBAR_FREQ_KHZ / XBAR_RAIL0_UV / XBAR_RAIL1_UV
-SYS_FREQ_KHZ / SYS_RAIL0_UV / SYS_RAIL1_UV
-NVD_FREQ_KHZ / NVD_RAIL0_UV / NVD_RAIL1_UV
-MCLK_FREQ_KHZ / MCLK_RAIL0_UV / MCLK_RAIL1_UV
-```
-
-Units: frequencies in kHz offsets, rails in µV (see What you can modify
-for the MCLK 2:1 convention and the validation ranges). Edit the file,
-then run `load-oc.sh`. For one-offs, skip the file entirely:
+Set `<DOMAIN>_FREQ_KHZ` in kHz and `<DOMAIN>_RAIL0_UV` and
+`<DOMAIN>_RAIL1_UV` in microvolts. The loader accepts frequencies from
+−2,000,000 to +20,000,000 kHz and rail offsets within ±200,000 µV.
+These are input checks. The driver and GPU determine the usable range.
+XBAR, SYS and NVD share MSVDD on the reference 5090.
 
 ```sh
-load-oc.sh --set xbar=475000,0,-12000
+./load-oc.sh --set xbar=475000,0,-12000 --dry-run
 ```
 
-## Diagnostics kit (`xbar-probe/`)
+Repeat `--set domain=freq[,rail0[,rail1]]` to override several domains for one
+run. Omitted rails keep their configured values. Run `./load-oc.sh` to apply
+the saved profile, or omit `--dry-run` from the override command to apply it
+for this run. Each apply writes all five domains and prints their control
+readback. `--disable` zeroes the five domains' clock and rail offsets.
 
-| tool | what it does |
-|---|---|
-| `ocx_set_stock` | the setter load-oc.sh calls: `<gpc\|xbar\|mclk\|sys\|nvd> <freq_khz> <rail0_uv> <rail1_uv>` — STOCK geometry (64-B records) |
-| `stock_dump` | read-only control-block readback, stock geometry (the `rec[0..4]` lines load-oc prints) |
-| `nvapi_volt_dump` / `nvapi_volt_probe` / `nvapi_volt_test` | MSVDD rail window (min/live/max/OV) via dlopen'd libnvidia-api — driver-agnostic |
-| `inspect`, `probe2`, `probe_fam1`, `probe_ids`, `write_test`, `bounds`, `diff_test`, `xbar_clock_demo` | the NVDRIVER-era mechanics probes (60-B record geometry) — they answer 0x1f on the stock branch; kept as the historical map of the family |
-| `cuinit`, `load` | CUDA helpers (`make cuda`, needs nvcc) — `load` is the no-CUDA-app load proxy alternative |
+## Live power, memory and rail limits
 
-Build: `make` (plain cc; 11 tools). The nvapi_* tools need
-`libnvidia-api.so.1` present at RUNTIME (any drivered system), not at build
-time.
+`status` shows measured board draw, requested and enforced caps, the memory
+offset range, and voltage telemetry for both rails where available. Use
+`--gpu` before the subcommand to select a board by UUID or PCI address for
+power and status. Voltage control and rail telemetry require one visible
+NVIDIA GPU. The MCLK setter also requires that GPU to be at `/dev/nvidia0`.
 
-## History & docs
+### Board power and memory
 
-- `docs/ocx.md` — phase 1 (2026-12-13): the confirmed profile, the
-  264-vs-247 boot-param discrepancy flag, what was already live.
-- `docs/xocd2.md` — phase 2 handoff: the probe mechanics, the GSP-wedge
-  incident, next steps. Its "CURRENT BOX STATE" section is stale history
-  (written mid-incident); the protocol facts stand.
-- Driver lineage: both docs predate capella's 2026-12-13 evening swap to
-  the stock NVIDIA 620 branch. `load-oc.sh` + `ocx_set_stock` target the
-  stock path. The nvdriver-era boot-param offsets (`gpc_clk_offset_mhz`,
-  `mem_clk_offset_mhz`, 2:1 units, load-time-only, reboot-gated) are a
-  SEPARATE mechanism — nvdriver only, and inert on stock.
+```sh
+./redline-limits power --watts 600 --dry-run
+./redline-limits memory --mhz 6000 --dry-run
+./redline-limits unlock-check --watts 600 --memory-mhz 6000
+```
 
-## Credits
+After reviewing a preview, run the same command with `sudo` and omit
+`--dry-run` to apply it. Both setters use the active driver range. The power
+setter checks the requested cap and reports the enforced cap on readback.
+The memory setter checks the MCLK control record and preserves its rail
+offsets. A later profile apply writes the profile's MCLK value.
 
-The source Windows profile (v0.50.9, RTX 5090 rig, profile "asdf"); the
-2026-12-13 OpenCode + Hermes probing sessions that mapped the private RM
-family; NVAPI per-domain delta semantics reference (LACT PR #1266);
-persistence-unit pattern (kovasky's nvidia-xbar.service). The XBAR-via-
-ioctl lineage: Loong0x00's demo (the gist this kit's `xbar-probe/
-xbar_clock_demo.c` descends from; authored for driver 610 + RTX 5090),
-discussed in LACT issue #1147, published in Kovasky Buezo's "NVIDIA XBAR
-Overclocking on Linux" (set_xbar.c — same control family, record geometry
-and field offsets as mapped here, verified on an RTX 5060 across drivers
-595/610, incl. the rail-index guidance: rail 1 = MSVDD for 5070…5090).
+Memory units matter when moving between tools. On the reference Blackwell
+card, `memory --mhz 6000` uses the same Redline offset as
+`MCLK_FREQ_KHZ=6000000` and corresponds to **3,000 MHz in the Vix clock
+table**. Use the NVML scale for `unlock-check --memory-mhz` and
+`vbios-build --memory-max-mhz`.
 
-## License
+| Restore | Command |
+| --- | --- |
+| Driver-default board power | `sudo ./redline-limits power --reset` |
+| Zero MCLK frequency offset | `sudo ./redline-limits memory --reset` |
+| Zero all profile clock and rail offsets | `./load-oc.sh --disable` |
 
-MIT — see LICENSE.
+### Experimental runtime voltage limits
+
+The profile's rail offsets shift per-domain voltage requests. The
+`voltage` subcommand edits the rail limit controls through private NVAPI
+calls. It accepts both NVVDD and MSVDD in millivolts.
+
+| Field | Meaning |
+| --- | --- |
+| `rel` | Reliability ceiling |
+| `alt` | Alternate operating ceiling |
+| `ov` | Overvoltage limit |
+| `vmin` | Minimum voltage |
+
+```sh
+./redline-limits voltage --offset-mv nvvdd.rel=-5 --offset-mv msvdd.rel=-55 --dry-run
+./redline-limits voltage --limit-mv nvvdd.rel=1040 --dry-run
+```
+
+`--offset-mv` sets the signed stored offset. `--limit-mv` calculates an offset
+from a target absolute limit. Repeat one form to edit multiple fields in a
+request. Save the original offsets from `status` for restoration. On the
+reference card, the original MSVDD REL offset reads **−50 mV**.
+
+The writer checks both the control record and the reported absolute limits.
+On a mismatch it attempts to restore the original state. Live reads and
+previews were tested on the RTX 5090. Voltage writes and stability under
+load still need hardware validation.
+
+## Build a VBIOS override
+
+Use a complete stock ROM matching the board subsystem and BIOS mode, plus
+the [Vix Editor CLI](https://github.com/Panchovix/nvidia-vbios-vix-editor).
+`--match-live` compares the ROM's PCI device ID and VBIOS version against the
+selected GPU. Confirm the board subsystem and BIOS mode from the ROM source.
+
+1. List the available fields, units, and editability.
+
+   ```sh
+   ./redline-limits vbios-fields stock.rom --match-live --editor /path/to/vix-editor/nvbios
+   ```
+
+2. Preview the edits, then build into a new output directory. The example
+   uses the 850 W and +7,998 MHz ceilings that were verified in a synthetic
+   RTX 5090 payload.
+
+   ```sh
+   ./redline-limits vbios-plan stock.rom --match-live --editor /path/to/vix-editor/nvbios \
+     --power-max-w 850 --memory-max-mhz 7998
+
+   ./redline-limits vbios-build stock.rom --match-live --editor /path/to/vix-editor/nvbios \
+     --power-max-w 850 --memory-max-mhz 7998 --output extended-5090
+   ```
+
+3. Point the [Linux Vix Loader](https://github.com/Panchovix/nvidia-linux-vbios-vix-loader)
+   at `extended-5090/loader.bin` for the matching GPU. It loads the payload
+   into driver memory at boot and keeps the normal boot entry as a fallback.
+   Redline also saves `edited.rom` and the Vix manifests alongside the payload.
+
+4. Boot the override entry and check the active driver ranges. A successful
+   check confirms that both requested values fit the reported ranges.
+
+   ```sh
+   ./redline-limits unlock-check --watts 850 --memory-mhz 7998
+   ./redline-limits status
+   ```
+
+Use repeatable `--set FIELD=VALUE` for other Vix fields supported by your ROM.
+
+| Control | Example fields | Unit |
+| --- | --- | --- |
+| Board power range and default | `power_min_w`, `power_default_w`, `power_max_w` | W |
+| Board input current | `input_current_*_ma` | mA |
+| Rail output overcurrent protection (OCP) | `nvvdd_output_ocp_*_ma`, `msvdd_output_ocp_*_ma` | mA |
+| Rail voltage equations and floors | `nvvdd_*_mv`, `msvdd_*_mv` | mV |
+| Experimental voltage behavior | `nvvdd_rel_alt_follow_ov`, `runtime_voltage_offsets` | flags |
+
+If the image contains experimental voltage hooks, the build exports
+`vfe-layout.json` for a compatible runtime tool. Live OCP and VFE writes
+remain outside Redline's current CLI.
+
+The stock 5090 ranges and the offline payload build were verified separately.
+The example override has yet to be verified on the physical card. Firmware
+acceptance, enforced power, and sustained clocks are separate checks. Higher
+ceilings can exceed the limits of the card, connector, or cooling hardware.
+See the [Vix field reference](https://github.com/Panchovix/nvidia-vbios-vix-editor/blob/main/docs/extended-fields.md)
+for board input, rail OCP, and voltage field behavior.
+
+## Diagnostics and development
+
+```sh
+make -C xbar-probe
+./xbar-probe/stock_dump
+./xbar-probe/ocx_set_stock --read-memory
+./xbar-probe/nvapi_volt_dump
+```
+
+`stock_dump` reads the RM domain records and measurements.
+`--read-memory` returns the active MCLK control in kHz.
+`nvapi_volt_dump` prints raw NVAPI rail data. Confirm performance and
+stability under your workload after reviewing control readback.
+
+The stock RM helpers use 64-byte domain records. The older `nvdriver` probes
+in `xbar-probe/` target a different, 60-byte layout. An exploratory nonzero
+mode write stalled the GSP on the test card. The current setter uses mode 0.
+The [original tuning notes](docs/ocx.md) and
+[RM protocol and recovery notes](docs/xocd2.md) record the earlier
+experiments. Optional CUDA diagnostics build with `make -C xbar-probe cuda`.
+
+## Credits and license
+
+Redline grew out of tuning the same RTX 5090 with
+[mVolt+](https://github.com/b00nz/mVolt) on Windows. The RM tooling builds on
+Loong0x00's [XBAR work](https://github.com/ilya-zlobintsev/LACT/issues/1147)
+and the LACT [NVAPI clock-domain work](https://github.com/ilya-zlobintsev/LACT/pull/1266).
+Panchovix's Vix tools provide firmware editing and loading.
+
+[MIT](LICENSE)

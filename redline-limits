@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Live NVIDIA GPU limits and offline Vix Editor integration."""
+import argparse
+import csv
+import ctypes as C
+from decimal import Decimal
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+GPU_FIELDS = (
+    "uuid", "name", "pci.bus_id", "driver_version", "vbios_version",
+    "pci.device_id", "pci.sub_device_id",
+    "power.draw", "power.limit", "enforced.power.limit", "power.default_limit",
+    "power.min_limit", "power.max_limit",
+)
+RAILS = ("nvvdd", "msvdd")
+LIMITS = ("rel", "alt", "ov", "vmin")
+BLOCK_SIZE = 0xAC8
+
+
+class RedlineError(Exception):
+    pass
+
+
+def command(*args):
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise RedlineError(result.stderr.strip() or result.stdout.strip()
+                           or f"{args[0]} exited with status {result.returncode}")
+    return result.stdout
+
+
+def select_gpu(selector):
+    rows = list(csv.reader(command(
+        "nvidia-smi", "--query-gpu=" + ",".join(GPU_FIELDS),
+        "--format=csv,noheader,nounits",
+    ).splitlines(), skipinitialspace=True))
+    if any(len(row) != len(GPU_FIELDS) for row in rows):
+        raise RedlineError("unexpected nvidia-smi response")
+    if selector is not None:
+        if re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", selector):
+            selector = "0000" + selector
+        rows = [row for row in rows if selector.lower() in (row[0].lower(), row[2].lower())]
+    if len(rows) != 1:
+        if not rows:
+            raise RedlineError("no matching NVIDIA GPU")
+        raise RedlineError("select one NVIDIA GPU by UUID or full PCI address with --gpu")
+    return dict(zip(GPU_FIELDS, rows[0]))
+
+
+def power_value(gpu, key):
+    value = gpu[key]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        raise RedlineError(f"GPU did not report {key} in watts ({value})")
+    return Decimal(value)
+
+
+def power(args, gpu):
+    before = power_value(gpu, "power.limit")
+    minimum = power_value(gpu, "power.min_limit")
+    maximum = power_value(gpu, "power.max_limit")
+    target = power_value(gpu, "power.default_limit") if args.reset else Decimal(args.watts)
+    if not minimum <= target <= maximum:
+        raise RedlineError(f"{target:g} W is outside the active range {minimum:g}–{maximum:g} W. "
+                           "Use vbios-plan --power-max-w to preview a higher firmware ceiling")
+    print(f"{gpu['name']} {gpu['pci.bus_id']}  board power {before:g} W → {target:g} W",
+          flush=True)
+    if args.dry_run or before == target:
+        return
+    command("nvidia-smi", "-i", gpu["uuid"], "-pl", format(target, "f"))
+    after = select_gpu(gpu["uuid"])
+    if power_value(after, "power.limit") != target:
+        raise RedlineError(f"requested {target:g} W, driver read back {after['power.limit']} W")
+    print(f"Requested {after['power.limit']} W, enforced {after['enforced.power.limit']} W")
+
+
+class ClockOffset(C.Structure):
+    _fields_ = [
+        ("version", C.c_uint), ("clock_type", C.c_int), ("pstate", C.c_int),
+        ("current", C.c_int), ("minimum", C.c_int), ("maximum", C.c_int),
+    ]
+
+
+def memory_range(gpu, require_minor=None):
+    nvml = C.CDLL("libnvidia-ml.so.1")
+
+    def call(name, types=(), values=()):
+        function = getattr(nvml, name)
+        function.argtypes = types
+        function.restype = C.c_int
+        result = function(*values)
+        if result:
+            nvml.nvmlErrorString.argtypes = [C.c_int]
+            nvml.nvmlErrorString.restype = C.c_char_p
+            raise RedlineError(f"{name} returned {nvml.nvmlErrorString(result).decode()}")
+
+    call("nvmlInit_v2")
+    try:
+        handle = C.c_void_p()
+        call("nvmlDeviceGetHandleByUUID", (C.c_char_p, C.POINTER(C.c_void_p)),
+             (gpu["uuid"].encode(), C.byref(handle)))
+        if require_minor is not None:
+            minor = C.c_uint()
+            call("nvmlDeviceGetMinorNumber", (C.c_void_p, C.POINTER(C.c_uint)),
+                 (handle, C.byref(minor)))
+            if minor.value != require_minor:
+                raise RedlineError(f"Redline's RM offset backend requires /dev/nvidia{require_minor}")
+        # NVML clock type 2 is memory. P0 reports the unrestricted offset range.
+        info = ClockOffset(C.sizeof(ClockOffset) | (1 << 24), 2, 0)
+        call("nvmlDeviceGetClockOffsets", (C.c_void_p, C.POINTER(ClockOffset)),
+             (handle, C.byref(info)))
+    finally:
+        nvml.nvmlShutdown()
+    return info.minimum, info.maximum
+
+
+def memory(args, gpu):
+    if select_gpu(None)["uuid"] != gpu["uuid"]:
+        raise RedlineError("GPU selection changed during read")
+    minimum, maximum = memory_range(gpu, require_minor=0)
+    target = 0 if args.reset else args.mhz
+    if not minimum <= target <= maximum:
+        raise RedlineError(f"{target:+d} MHz is outside the active range {minimum:+d} to {maximum:+d} MHz. "
+                           "Use vbios-plan --memory-max-mhz to preview a higher firmware ceiling")
+    helper = Path(__file__).resolve().parent / "xbar-probe" / "ocx_set_stock"
+    if not helper.is_file():
+        raise RedlineError("build the RM helper with make -C xbar-probe ocx_set_stock")
+    current = Decimal(command(str(helper), "--read-memory").strip()) / 1000
+    print(f"Redline MCLK offset (NVML-scale MHz)  {current:+g} → {target:+d}", flush=True)
+    if args.dry_run or current == target:
+        return
+    command(str(helper), "mclk", str(target * 1000))
+    readback = Decimal(command(str(helper), "--read-memory").strip()) / 1000
+    if readback != target:
+        raise RedlineError(f"MCLK control read back {readback:+g} MHz, requested {target:+d} MHz")
+    print(f"MCLK control readback  {readback:+g} MHz")
+
+
+def check_range(args, gpu):
+    maximum = power_value(gpu, "power.max_limit")
+    minimum = power_value(gpu, "power.min_limit")
+    mem_min, mem_max = memory_range(gpu)
+    print(f"{gpu['name']} {gpu['pci.bus_id']}  driver {gpu['driver_version']}  VBIOS {gpu['vbios_version']}")
+    print(f"Board power range {minimum:g}–{maximum:g} W  requested {gpu['power.limit']} W"
+          f"  enforced {gpu['enforced.power.limit']} W")
+    print(f"Memory offset range {mem_min:+d} to {mem_max:+d} MHz (NVML scale)")
+    outside = []
+    if args.watts is not None and not minimum <= args.watts <= maximum:
+        outside.append(f"{args.watts} W")
+    if args.memory_mhz is not None and not mem_min <= args.memory_mhz <= mem_max:
+        outside.append(f"{args.memory_mhz:+d} MHz")
+    if outside:
+        raise RedlineError("active ranges do not cover " + " and ".join(outside))
+
+
+class Voltage:
+    """Private NVAPI rail blocks as used by the existing Redline probes."""
+
+    def __init__(self):
+        self.library = C.CDLL("libnvidia-api.so.1")
+        self.query = self.library.nvapi_QueryInterface
+        self.query.argtypes = [C.c_uint32]
+        self.query.restype = C.c_void_p
+        init = self.function(0x0150E828, "Initialize")
+        enum = self.function(0xE5AC921F, "EnumPhysicalGPUs",
+                             C.POINTER(C.c_void_p), C.POINTER(C.c_uint32))
+        init()
+        handles = (C.c_void_p * 64)()
+        count = C.c_uint32()
+        enum(handles, C.byref(count))
+        if count.value != 1 or not handles[0]:
+            raise RedlineError("voltage controls require exactly one visible physical NVIDIA GPU")
+        self.gpu = handles[0]
+
+    def function(self, identifier, name, *types):
+        address = self.query(identifier)
+        if not address:
+            raise RedlineError(f"NVAPI {name} is unavailable")
+        call = C.CFUNCTYPE(C.c_int, *types)(address)
+
+        def checked(*args):
+            status = call(*args)
+            if status:
+                raise RedlineError(f"NVAPI {name} returned {status}")
+        return checked
+
+    def get(self, status=False):
+        identifier, name = ((0x5D0634EE, "VoltVoltRailsGetStatus") if status
+                            else (0xA3070DB0, "VoltVoltRailsGetControl"))
+        # The current Linux shim translates V1 control writes through V2.
+        # Use the native control version to preserve the complete records.
+        version = ((1 if status else 2) << 16) | BLOCK_SIZE
+        block = C.create_string_buffer(BLOCK_SIZE)
+        struct.pack_into("<II", block, 0, version, 3)
+        self.function(identifier, name, C.c_void_p, C.c_void_p)(self.gpu, block)
+        if struct.unpack_from("<II", block) != (version, 3):
+            raise RedlineError(f"unexpected {name} response layout")
+        return block.raw
+
+    def set(self, data):
+        block = C.create_string_buffer(bytes(data), BLOCK_SIZE)
+        self.function(0x87C55C8A, "VoltVoltRailsSetControl",
+                      C.c_void_p, C.c_void_p)(self.gpu, block)
+
+
+def rail_base(rail):
+    return 0x48 + 0x54 * RAILS.index(rail)
+
+
+def rail_rows(status, control=None):
+    rows = {}
+    for rail in RAILS:
+        base = rail_base(rail)
+        kind, live, rel, alt, ov, effective, vmin = struct.unpack_from("<7I", status, base)
+        if not kind or not all(0 < value <= 2_000_000 for value in (live, rel, alt, ov, vmin)):
+            continue
+        row = {"live": live, "effective": effective, "rel": rel,
+               "alt": alt, "ov": ov, "vmin": vmin}
+        if control is not None and struct.unpack_from("<I", control, base)[0]:
+            offsets = struct.unpack_from("<4i", control, base + 4)
+            if all(abs(value) <= 2_000_000 for value in offsets):
+                row["offsets"] = dict(zip(LIMITS, offsets))
+        rows[rail] = row
+    return rows
+
+
+def render_rails(rows):
+    print("Voltage (mV)     Live  Effective      REL      ALT       OV     VMIN")
+    for rail in RAILS:
+        if rail not in rows:
+            print(f"{rail.upper():13} unavailable")
+            continue
+        row = rows[rail]
+        print(f"{rail.upper():13}" + "".join(
+            f"{row[field] / 1000:9.3f}" if row[field] else "      N/A"
+            for field in ("live", "effective", *LIMITS)))
+        if "offsets" in row:
+            print("  Limit offsets  " + "  ".join(
+                f"{field.upper()} {offset / 1000:+g}" for field, offset in row["offsets"].items()))
+
+
+def status(gpu):
+    print(f"{gpu['name']} {gpu['pci.bus_id']}  driver {gpu['driver_version']}  VBIOS {gpu['vbios_version']}")
+    print(f"Board power (W)  draw {gpu['power.draw']}  requested {gpu['power.limit']}"
+          f"  enforced {gpu['enforced.power.limit']}  default {gpu['power.default_limit']}"
+          f"  range {gpu['power.min_limit']}–{gpu['power.max_limit']}")
+    try:
+        mem_min, mem_max = memory_range(gpu)
+        print(f"Memory offset range  {mem_min:+d} to {mem_max:+d} MHz (NVML scale)")
+    except (OSError, AttributeError, RedlineError) as error:
+        print(f"Memory offset range unavailable ({error})")
+    try:
+        if select_gpu(None)["uuid"] != gpu["uuid"]:
+            raise RedlineError("GPU selection changed during read")
+        api = Voltage()
+        limits = api.get(status=True)
+        try:
+            control = api.get()
+        except RedlineError as error:
+            print(f"Voltage offsets unavailable ({error})")
+            control = None
+        render_rails(rail_rows(limits, control))
+    except (OSError, RedlineError) as error:
+        print(f"Rail telemetry unavailable ({error})")
+    print("Board-input and rail current limits are available through vbios-fields where the ROM supports them.")
+
+
+def voltage_changes(values):
+    changes = {}
+    for value in values:
+        match = re.fullmatch(r"(nvvdd|msvdd)\.(rel|alt|ov|vmin)=([+-]?[0-9]+(?:\.[0-9]{1,3})?)", value)
+        if not match:
+            raise RedlineError(f"expected RAIL.LIMIT=mV, got {value!r}")
+        rail, field, number = match.groups()
+        key = (rail, field)
+        if key in changes:
+            raise RedlineError(f"duplicate voltage setting {rail}.{field}")
+        microvolts = Decimal(number) * 1000
+        if abs(microvolts) > 2_000_000:
+            raise RedlineError(f"{rail}.{field} is outside ±2000 mV")
+        changes[key] = int(microvolts)
+    return changes
+
+
+def voltage(args, api):
+    changes = voltage_changes(args.offset_mv or args.limit_mv)
+    before = api.get()
+    baseline = rail_rows(api.get(status=True), before)
+    if api.get() != before:
+        raise RedlineError("rail controls changed during read, retry")
+    candidate = bytearray(before)
+    targets = {}
+    for (rail, field), value in changes.items():
+        row = baseline.get(rail, {})
+        if "offsets" not in row:
+            raise RedlineError(f"{rail.upper()} limit control is unavailable")
+        previous = row["offsets"][field]
+        delta = value - (previous if args.offset_mv else row[field])
+        target = row[field] + delta
+        if not 0 < target <= 2_000_000:
+            raise RedlineError(f"{rail}.{field} would be outside the voltage range (0, 2000] mV")
+        targets.setdefault(rail, {})[field] = target
+        struct.pack_into("<i", candidate, rail_base(rail) + 4 + 4 * LIMITS.index(field),
+                         previous + delta)
+        print(f"{rail.upper()} {field.upper()}  {row[field] / 1000:g} → {target / 1000:g} mV "
+              f"(offset {(previous + delta) / 1000:+g} mV)", flush=True)
+    for rail, limits in targets.items():
+        row = baseline[rail] | limits
+        if not row["vmin"] <= row["rel"] <= row["alt"] <= row["ov"]:
+            raise RedlineError(f"{rail.upper()} requires VMIN ≤ REL ≤ ALT ≤ OV")
+    if args.dry_run or candidate == before:
+        return
+    try:
+        api.set(candidate)
+        readback = api.get()
+        actual = rail_rows(api.get(status=True), readback)
+        if any(readback[rail_base(rail):rail_base(rail) + 0x54]
+               != candidate[rail_base(rail):rail_base(rail) + 0x54] for rail in RAILS):
+            raise RedlineError("rail control records did not match the request")
+        for rail, limits in targets.items():
+            if any(
+                actual.get(rail, {}).get(field) != expected for field, expected in limits.items()
+            ):
+                raise RedlineError(f"{rail.upper()} reported limits did not match the request")
+    except (RedlineError, KeyboardInterrupt) as error:
+        try:
+            if api.get() != before:
+                api.set(before)
+            if api.get() != before:
+                raise RedlineError("original control block did not read back")
+            restored = rail_rows(api.get(status=True))
+            if any(restored.get(rail, {}).get(field) != baseline[rail][field]
+                   for rail, limits in targets.items() for field in limits):
+                raise RedlineError("original voltage limits did not read back")
+        except RedlineError as restore_error:
+            raise RedlineError(f"{error}. Restore could not be verified ({restore_error})") from restore_error
+        raise RedlineError(f"{error or 'interrupted'}. Original rail limits verified") from error
+    render_rails(actual)
+
+
+def vix(args):
+    executable = args.editor
+    if "/" in executable:
+        executable = str(Path(executable).expanduser().resolve(strict=True))
+
+    def editor(*values, cwd=None):
+        process = subprocess.run((executable, *values), cwd=cwd, capture_output=True,
+                                 text=True, check=False)
+        try:
+            result = json.loads(process.stdout or process.stderr)
+            if not process.returncode and result.get("ok") is True and result.get("schema_version") == 1:
+                return result["result"]
+            if "error" in result:
+                error = result["error"]
+                raise RedlineError(f"Vix Editor {error['code']} ({error['message']})")
+        except (ValueError, AttributeError, KeyError):
+            pass
+        raise RedlineError(process.stderr.strip() or "unexpected Vix Editor response")
+
+    rom = str(args.rom.resolve(strict=True))
+    info = editor("verify", rom)
+    if args.match_live:
+        gpu = select_gpu(args.gpu)
+        device_id = int(gpu["pci.device_id"], 16)
+        pci_device = f"{device_id & 0xffff:04x}:{device_id >> 16:04x}"
+        if info["pci_device"] != pci_device or gpu["vbios_version"].upper() not in {
+            version.upper() for version in info["versions"]
+        }:
+            raise RedlineError(f"ROM identity {info['pci_device']} {', '.join(info['versions'])} "
+                               f"differs from {pci_device} {gpu['vbios_version']}")
+        print(f"ROM PCI device and VBIOS version match {gpu['pci.bus_id']}"
+              f" (live subsystem {gpu['pci.sub_device_id']})", file=sys.stderr)
+    if args.action == "vbios-fields":
+        print(f"{info['architecture']['product']}  SHA-256 {info['sha256']}")
+        for field in info["fields"]:
+            if not field["key"].startswith((
+                "nvvdd_", "msvdd_", "power_", "input_current_", "runtime_voltage_offsets",
+                "memory_offset_", "gpc_offset_",
+            )):
+                continue
+            flags = ", ".join(label for key, label in (
+                ("experimental", "experimental"), ("opt_in", "opt-in"),
+            ) if field.get(key))
+            access = "editable" if field["editable"] else "read-only"
+            bounds = field.get("bounds") or {}
+            low, high = bounds.get("minimum"), bounds.get("maximum")
+            if field["editable"] and low is not None and high is not None:
+                access += f" (editor range {low:g}–{high:g})"
+            print(f"{field['key']:35} {str(field['current']):>10} {field['units']:4}  "
+                  f"{access}" + (f", {flags}" if flags else ""))
+        return
+
+    changes = {}
+    for spec in args.set:
+        key, separator, value = spec.partition("=")
+        if not separator or not key or not value or key in changes:
+            raise RedlineError(f"expected a unique FIELD=VALUE, got {spec!r}")
+        changes[key] = value
+    for key, value in (
+        ("power_max_w", args.power_max_w),
+        ("memory_offset_max_mhz", args.memory_max_mhz),
+    ):
+        if value is not None:
+            if key in changes or (key == "memory_offset_max_mhz" and "dram_max_table_mhz" in changes):
+                raise RedlineError(f"duplicate setting for {key}")
+            changes[key] = str(value)
+    if not changes:
+        raise RedlineError("provide --set, --power-max-w, or --memory-max-mhz")
+    sets = [item for key, value in changes.items() for item in ("--set", f"{key}={value}")]
+    source = ("--expect-sha256", info["sha256"])
+    plan = editor("edit", rom, *source, *sets, "--dry-run")
+    if args.action == "vbios-plan":
+        print(json.dumps(plan, indent=2))
+        return
+
+    output = args.output.expanduser().absolute()
+    if output.exists() or output.is_symlink():
+        raise RedlineError(f"output already exists: {output}")
+    representation = ("--representation", args.representation) if args.representation else ()
+    with TemporaryDirectory(prefix=".redline-vbios-", dir=output.parent) as temporary:
+        bundle = Path(temporary) / "bundle"
+        bundle.mkdir()
+        editor("edit", rom, "edited.rom", *source, *sets, cwd=bundle)
+        edited = editor("verify", "edited.rom", cwd=bundle)
+        editor("normalize", "edited.rom", "loader.bin", *representation, cwd=bundle)
+        payload = editor("verify", "loader.bin", cwd=bundle)
+        fields = {field["key"]: field["current"] for field in payload["fields"]}
+        for key, target in (
+            ("power_max_w", args.power_max_w),
+            ("memory_offset_max_mhz", args.memory_max_mhz),
+        ):
+            if target is not None and fields.get(key) != target:
+                raise RedlineError(f"normalized payload did not retain {key}={target}")
+        hooks = any(field["key"] == "runtime_voltage_offsets" and field["current"] == 1
+                    for field in edited["fields"])
+        if hooks:
+            editor("vfe-layout", "loader.bin", "--output", "vfe-layout.json", cwd=bundle)
+        # Reserve the destination exclusively before publishing the complete bundle.
+        output.mkdir()
+        try:
+            bundle.rename(output)
+        except OSError:
+            output.rmdir()
+            raise
+    print(f"Verified archival image  {output / 'edited.rom'}")
+    print(f"Verified loader payload  {output / 'loader.bin'}")
+    if hooks:
+        print(f"Experimental VFE layout  {output / 'vfe-layout.json'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gpu", help="GPU UUID or full PCI address (live power and status)")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status", help="read GPU power, both rail voltages, and limit offsets")
+    p = commands.add_parser("power", help="set the board power limit inside the driver's range")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--watts", type=int)
+    group.add_argument("--reset", action="store_true", help="restore the driver's default watts")
+    p.add_argument("--dry-run", action="store_true")
+    p = commands.add_parser("memory", help="set and verify the Redline memory-domain offset")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--mhz", type=int, help="offset in NVML-scale MHz")
+    group.add_argument("--reset", action="store_true", help="clear the Redline MCLK offset")
+    p.add_argument("--dry-run", action="store_true")
+    p = commands.add_parser("unlock-check", help="read the active driver ranges after loading an override")
+    p.add_argument("--watts", type=int, help="check that this board power request is available")
+    p.add_argument("--memory-mhz", type=int, help="check that this NVML-scale memory offset is available")
+    p = commands.add_parser("voltage", help="change runtime rail limits via experimental NVAPI controls")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--offset-mv", action="append", metavar="RAIL.LIMIT=mV",
+                       help="set a signed stored offset, repeatable")
+    group.add_argument("--limit-mv", action="append", metavar="RAIL.LIMIT=mV",
+                       help="set an absolute driver-reported limit, repeatable")
+    p.add_argument("--dry-run", action="store_true")
+    for action, help_text in (
+        ("vbios-fields", "verify a stock ROM and list its voltage, current, and power fields"),
+        ("vbios-plan", "validate VBIOS changes in memory and print the Vix manifest"),
+        ("vbios-build", "write a verified edited ROM and a separate Vix Loader payload"),
+    ):
+        p = commands.add_parser(action, help=help_text)
+        p.add_argument("rom", type=Path)
+        p.add_argument("--editor", default="nvbios", help="path to the Vix Editor CLI")
+        p.add_argument("--match-live", action="store_true", help="check ROM PCI device and VBIOS version against the selected GPU")
+        if action != "vbios-fields":
+            p.add_argument("--set", metavar="FIELD=VALUE", action="append", default=[])
+            p.add_argument("--power-max-w", type=int, help="edit the board power ceiling in watts")
+            p.add_argument("--memory-max-mhz", type=int, help="edit the memory offset ceiling in NVML-scale MHz")
+        if action == "vbios-build":
+            p.add_argument("--output", type=Path, required=True, help="new directory for ROM and payload")
+            p.add_argument("--representation", help="optional Vix payload representation")
+    args = parser.parse_args()
+
+    if args.action.startswith("vbios-"):
+        if args.gpu and not args.match_live:
+            parser.error("--gpu requires --match-live for VBIOS commands")
+        vix(args)
+        return
+
+    gpu = select_gpu(args.gpu)
+    if args.action == "voltage" and select_gpu(None)["uuid"] != gpu["uuid"]:
+        raise RedlineError("GPU selection changed during read")
+    if args.action == "status":
+        status(gpu)
+        return
+    if args.action == "unlock-check":
+        check_range(args, gpu)
+        return
+
+    def apply():
+        if args.action == "power":
+            power(args, select_gpu(gpu["uuid"]))
+        elif args.action == "memory":
+            memory(args, select_gpu(gpu["uuid"]))
+        else:
+            voltage(args, Voltage())
+
+    if args.dry_run:
+        apply()
+        return
+    if os.geteuid():
+        raise RedlineError("run this write command with sudo or add --dry-run")
+    with open("/run/redline-limits.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apply()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RedlineError, AttributeError, KeyboardInterrupt) as error:
+        print(f"redline-limits: {error or 'interrupted'}", file=sys.stderr)
+        sys.exit(1)

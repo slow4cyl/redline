@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — deploy the redline tool directory (load-oc.sh + xbar-probe helpers).
+# install.sh — deploy load-oc.sh, redline-limits and the xbar-probe helpers.
 #
 # Usage:
 #   ./install.sh [--prefix DIR] [--no-build] [--dry-run]
@@ -28,13 +28,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-info "plan: tool directory -> $PREFIX (load-oc.sh + xbar-probe + oc-profile.conf)$([ "$BUILD" -eq 1 ] && printf ', build helpers with cc')"
+info "plan: tool directory -> $PREFIX (load-oc.sh + redline-limits + xbar-probe + oc-profile.conf)$([ "$BUILD" -eq 1 ] && printf ', build helpers with cc')"
 [ "$DRY" -eq 1 ] && exit 0
 
 mkdir -p "$PREFIX/xbar-probe"
-cp "$HERE/load-oc.sh" "$PREFIX/load-oc.sh"
-chmod +x "$PREFIX/load-oc.sh"
-cp "$HERE"/xbar-probe/*.c "$HERE"/xbar-probe/*.cu "$HERE"/xbar-probe/Makefile "$PREFIX/xbar-probe/"
+if [[ ! "$HERE" -ef "$PREFIX" ]]; then
+  cp "$HERE/load-oc.sh" "$HERE/redline-limits" "$PREFIX/"
+  cp "$HERE"/xbar-probe/*.c "$HERE"/xbar-probe/*.cu "$HERE"/xbar-probe/Makefile "$PREFIX/xbar-probe/"
+fi
+chmod +x "$PREFIX/load-oc.sh" "$PREFIX/redline-limits"
 if [ ! -f "$PREFIX/oc-profile.conf" ]; then
   cp "$HERE/oc-profile.conf.example" "$PREFIX/oc-profile.conf"
   info "seeded $PREFIX/oc-profile.conf from the example (capella-tuned profile)"
@@ -52,3 +54,4 @@ info "done. usage:"
 info "  $PREFIX/load-oc.sh --show        # effective values (no root)"
 info "  $PREFIX/load-oc.sh               # apply the profile (sudo)"
 info "  $PREFIX/load-oc.sh --disable     # back to stock"
+info "  $PREFIX/redline-limits status    # power and both voltage rails"
